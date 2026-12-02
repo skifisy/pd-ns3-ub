@@ -13,6 +13,7 @@
     "ep": 256
   },
   "scheduler": {
+    "dp_placement": "spread-first",
     "domain_max_concurrent_batches": 1,
     "cache_policy": "v13-arrival-snapshot-inflight-wait",
     "prefill": {

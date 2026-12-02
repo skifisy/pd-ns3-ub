@@ -39,8 +39,8 @@ class PrefillTrafficTest(unittest.TestCase):
         cls.root = Path(cls.temp.name)
         cls.trace = cls.root / "trace.jsonl"
         # Two formal requests share a cached prefix and each produce several
-        # new blocks. They enter the same batch on distinct TP groups. Include a
-        # zero-output request to exercise the batch-less D_DONE gate as well.
+        # new blocks. Legacy placement puts both in one wave, so the tests can
+        # check shared phases. The zero-output request exercises batch-less D_DONE.
         requests = [
             dict(request_id=0, timestamp=0, input_length=512,
                  output_length=1, hash_ids=["cached"]),
@@ -56,7 +56,7 @@ class PrefillTrafficTest(unittest.TestCase):
             output = cls.root / name
             cls.run_command([
                 GENERATOR, cls.trace, "--config", CONFIG, "--warmup-requests", "1",
-                "--dag-detail", detail, "--csv-writer-process", process,
+                "--dp-placement", "legacy", "--dag-detail", detail, "--csv-writer-process", process,
                 "--out-dir", output, "--no-progress",
             ])
             cls.convert(output / "task_dag.csv", output)

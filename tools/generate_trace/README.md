@@ -4,6 +4,21 @@
 `mooncake_dag_to_traffic_v15.py` 生成可直接执行的 traffic。两个脚本及配置
 均位于本目录；`run_mooncake_v15_glm51.sh` 从自身目录解析脚本位置。
 
+## DP 实例分配
+
+GLM-5.1 配置默认使用 `scheduler.dp_placement = "spread-first"`。每个 DP 实例对应一整组
+TP ranks。Prefill 按队列顺序向当前空闲的所有 EP 域派发，优先让每个 TP 组接收一条请求。
+只有可用空组都已占用，才在有剩余容量的组内合批，并优先选择预计本地计算量较小的组。
+Prefill 各域仍按原有逐层流水独立推进。Decode 在每步边界优先将新请求分给空组，空组用完后
+按预计下一步本地计算量、驻留 KV 字节和输入读取预测选组。Decode 请求从首次接纳到最后一步
+始终使用同一组，域内仍以共享 EP 轮次推进。
+
+已有配置省略该字段时使用 `legacy`，可用生成器参数 `--dp-placement legacy` 或
+`--dp-placement spread-first` 覆盖配置。同组容量继续由 `--prefill-max-batch` 和
+`--decode-max-batch` 控制。`batches_debug.csv` 的 `local_batch_sizes` 和 `request_tp_groups`
+可用于对比两种策略。`spread-first` 的 `scheduler_candidates.csv` 每次接纳只记录选中组，
+其中 `projected_local_compute_us` 是该组加入此请求后的本地计算量估算。
+
 ## 存储节点与端口
 
 - 计算端口使用选定 TP 组中每个 rank 对应的 `(node, port)`。
@@ -23,9 +38,8 @@ Prefill 写入与 Decode 读取同一个 key 时，节点相同，端口可以�
 TP8 在至少八个端口时，同层各 rank 使用不同端口；TP2 的单层访问使用两个端口。
 后续层轮换端口；本次不增加每个 rank 的传输流数。
 
-生成器的任务预测和候选 TP 组评分查询相同规则选出的物理端口。
-评分保持原有估计方法，预测不等于 ns-3 实测时间。端口并行度变化可能影响预测、
-排队和调度结果；策略及 KV 数据依赖语义保持原样。
+生成器的任务预测和候选 TP 组评分查询相同规则选出的物理端口。端口并行度会影响预计读入时间，
+进而影响排队和调度结果。仿真执行时间以 ns-3 的实测结果为准。
 `summary.json` 包含 `storage_port_policy`、`storage_port_selection_seed` 和
 按阶段、节点、端口统计的 `storage_access` 流数及原始字节数。
 
