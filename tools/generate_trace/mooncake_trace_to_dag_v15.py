@@ -4,6 +4,7 @@
 Open-loop event scheduling. Prefill and Decode optionally use a GLM-5.1
 MLA + DSA + MoE FLOPs model (per-DP TP attention, shared EP routed experts);
 legacy timing remains available when compute_model.mode is absent/"legacy".
+The spread-first policy uses empty DP engines before growing local batches.
 Decode counts one new query per request plus its current KV context. Every
 batch uses one whole-step Compute TIMER after all required input KV is read.
 New requests may read all layers after their own Prefill completes, while the
@@ -43,7 +44,7 @@ FIXED_P_DOMAIN_COUNT = 3
 FIXED_D_DOMAIN_COUNT = 1
 SCHEMA = "v14-domain-serial-batch-tp-logical"
 MAX_DEPENDENCY_FANIN = 512
-VERSION = "v15-decode-request-final-write-20261105-v9"
+VERSION = "v15-dp-spread-first-20261126"
 
 FLOP_METRIC_FIELDS = (
     "mla_projection_flops", "indexer_projection_flops", "indexer_score_flops",
@@ -54,6 +55,7 @@ TIME_METRIC_FIELDS = (
     "attention_time_us", "dense_ffn_time_us", "router_time_us",
     "routed_expert_time_us", "shared_expert_time_us",
 )
+LOCAL_TIME_METRIC_FIELDS = tuple(name for name in TIME_METRIC_FIELDS if name != "routed_expert_time_us")
 
 # Public Ascend 950PR 32-AI-subsystem bin from Huawei's 2026 architecture
 # white paper: INT8 peak = 919 TOPS.  The 28-subsystem bin is 804 TOPS.
@@ -187,6 +189,7 @@ def local_batch_limit(settings, default, label):
 class Model:
     def __init__(self, cfg):
         self.choose_storage_endpoint = lru_cache(maxsize=32768, typed=True)(self.choose_storage_endpoint)
+        self.storage_port_base = lru_cache(maxsize=32768, typed=True)(self.storage_port_base)
         self.config = copy.deepcopy(cfg)
         model = cfg["model"]
         timing = cfg["timing"]
@@ -295,19 +298,24 @@ class Model:
                                 "network-aware"}:
             decode_scheduler = "first-token-aware"
         self.decode_scheduler = decode_scheduler
-        self.decode_tp_assignment = "admission-cohort-load-aware-request-pinned"
+        self.random_seed = int(scheduling.get("random_seed", 1))
+        scheduler = cfg.get("scheduler", {})
+        self.dp_placement = str(scheduler.get("dp_placement", "legacy")).lower()
+        if self.dp_placement not in {"legacy", "spread-first"}:
+            raise ValueError("scheduler.dp_placement must be 'legacy' or 'spread-first'")
+        self.decode_tp_assignment = (
+            "spread-first-request-pinned" if self.dp_placement == "spread-first"
+            else "per-dp-engine-cohort-load-aware-request-pinned"
+        )
         if "decode_scheduler" in scheduling:
             self.ignored_config_settings.append(
                 "scheduling.decode_scheduler is superseded for D TP placement by "
-                "admission-cohort-load-aware-request-pinned; continuous-batch admission remains FIFO"
+                f"{self.decode_tp_assignment}; continuous-batch admission remains FIFO"
             )
-        self.random_seed = int(scheduling.get("random_seed", 1))
-        scheduler = cfg.get("scheduler", {})
         p = scheduler.get("prefill", {})
         d = scheduler.get("decode", {})
         self.p_max_num_seqs = local_batch_limit(p, 16, "scheduler.prefill")
         self.d_max_num_seqs = local_batch_limit(d, 64, "scheduler.decode")
-        self.decode_tp_assignment = "per-dp-engine-cohort-load-aware-request-pinned"
         for name in ("max_tokens", "max_batch_tokens"):
             if p.get(name) is not None:
                 raise ValueError(f"scheduler.prefill.{name} must be null/absent: v14 has no token cap")
@@ -349,6 +357,15 @@ class Model:
         )
         self.storage_nodes = list(storage["nodes"])
         self.storage_ports = list(storage["ports"])
+        self.storage_port_seed = storage.get("port_selection_seed", self.random_seed)
+        if type(self.storage_port_seed) is not int or self.storage_port_seed < 0:
+            raise ValueError("storage.port_selection_seed must be a nonnegative integer")
+        if any(type(p) is not int or not 0 <= p < 255 for p in self.storage_ports + self.server_ports):
+            raise ValueError("physical ports must be integer UB port IDs in 0..254")
+        if len(set(self.storage_ports)) != len(self.storage_ports):
+            raise ValueError("storage.ports must not contain duplicate ports")
+        if len(set(self.storage_nodes)) != len(self.storage_nodes):
+            raise ValueError("storage.nodes must not contain duplicate nodes")
         pd_analysis = cfg.get("pd_analysis", {})
         self.pd_window_ms = int(pd_analysis.get("window_ms", 600_000))
         self.p_group_tps_config = self._optional_positive_float(
@@ -459,6 +476,13 @@ class Model:
         self.d_dp_degree = self.ep_degree // self.d_tp_degree
         self._configure_prefill_compute_model(cfg.get("compute_model", {}))
         self._configure_decode_compute_model(cfg.get("compute_model", {}))
+        if self.dp_placement == "spread-first" and self.prefill_compute_mode == "glm51_flops":
+            self.local_compute_weights = {
+                "P": self._local_compute_weights(self.p_tp_degree, self.prefill_efficiency,
+                                                 self.shared_expert_tp_degree),
+                "D": self._local_compute_weights(self.d_tp_degree, self.decode_efficiency,
+                                                 self.decode_shared_expert_tp_degree),
+            }
         self.p_domain_slot_bound = self.p_dp_degree * self.p_max_num_seqs
         self.d_domain_slot_bound = self.d_dp_degree * self.d_max_num_seqs
         for name, value in (("prefill_us_per_token", self.prefill_us_per_token),
@@ -810,6 +834,34 @@ class Model:
         return self._layer_metrics(group_stats, layer, self.p_tp_degree,
                                    self.prefill_efficiency, self.shared_expert_tp_degree)
 
+    def _local_compute_weights(self, tp_degree, efficiency, shared_tp_degree):
+        """Project the single-group model onto its three additive workload counts."""
+        fields = ("miss_tokens", "indexer_pairs", "sparse_pairs")
+        weights = []
+        for field in fields:
+            counts = dict.fromkeys((*fields, "cached_tokens", "request_count"), 0)
+            counts[field] = 1
+            rows = (self._layer_metrics({0: counts}, layer, tp_degree, efficiency, shared_tp_degree)
+                    for layer in range(self.num_layers))
+            weights.append(math.fsum(row[name] for row in rows for name in LOCAL_TIME_METRIC_FIELDS))
+        return weights
+
+    def request_local_compute_us(self, state, role):
+        """Estimate work on the chosen attention DP group for this wave or step."""
+        if role == "P":
+            queries = state["debug"]["miss_tokens"]
+            context = state["debug"]["cached_tokens"]
+            if self.prefill_compute_mode == "legacy":
+                return queries * self.prefill_us_per_token
+        else:
+            queries = 1
+            context = state["req"]["input_length"] + state["token"]
+            if self.decode_compute_mode == "legacy":
+                return self.decode_duration_us(1) if state["token"] else self.first_decode_step_us
+        pairs, sparse_pairs = self._dsa_pair_counts(queries, context, self.glm51_arch["index_topk"])
+        query_us, pair_us, sparse_pair_us = self.local_compute_weights[role]
+        return queries * query_us + pairs * pair_us + sparse_pairs * sparse_pair_us
+
     def _layer_metrics(self, group_stats, layer, tp_degree, efficiency, shared_tp_degree):
         """Shared arithmetic model; group miss_tokens counts newly computed queries."""
         a = self.glm51_arch
@@ -1104,6 +1156,35 @@ class Model:
         idx = stable_hash_int("kv-storage-endpoint", tag) % endpoint_count
         node_idx, port_idx = divmod(idx, len(self.storage_ports))
         return self.storage_nodes[node_idx], self.storage_ports[port_idx]
+    def choose_storage_node(self, key):
+        # Preserve EXACTLY the old block-to-node mapping for the same config.
+        # Ports are shared access paths to this node's complete KV contents.
+        return self.choose_storage_endpoint(key)[0]
+
+    def storage_port_base(self, key, request_id, stage):
+        return stable_hash_int("storage-access-port-v1", self.storage_port_seed,
+                               request_id, key, stage) % len(self.storage_ports)
+
+    def storage_access_endpoint(self, key, request_id, stage, layer, rank):
+        index = (self.storage_port_base(key, request_id, stage) + max(0, layer) + rank) % len(self.storage_ports)
+        return self.choose_storage_node(key), self.storage_ports[index]
+
+    def storage_read_endpoints(self, key, request_id, stage, degree, total_bytes):
+        # Used once per request/block during candidate scoring, never per TP
+        # candidate. Deduplicate the small set of physical access endpoints.
+        base = self.storage_port_base(key, request_id, stage)
+        indices = set()
+        if self.num_layers >= len(self.storage_ports) and total_bytes >= self.num_layers:
+            # Rank zero alone visits every port in one complete layer cycle.
+            indices.update(range(len(self.storage_ports)))
+        else:
+            for layer in range(self.num_layers):
+                size = self.layer_bytes(total_bytes, layer)
+                for rank in range(min(degree, size)):
+                    indices.add((base + layer + rank) % len(self.storage_ports))
+        node = self.choose_storage_node(key)
+        return tuple((node, self.storage_ports[i]) for i in sorted(indices))
+
     def group_physical_bytes(self, logical_bytes, endpoints):
         if not tuple(endpoints):
             raise ValueError("service domain must expose at least one endpoint")
@@ -1217,7 +1298,7 @@ CANDIDATE_FIELDS = [
     "compute_queue_us", "estimated_read_finish_us", "score", "selected",
     "request_id", "resident_kv_bytes", "remaining_decode_steps",
     "resident_requests", "server_resident_kv_bytes", "placement_policy",
-    "request_ids",
+    "request_ids", "projected_local_compute_us",
 ]
 BATCH_FIELDS = [
     "batch_id", "batch_type", "batch_step_index", "request_ids", "batch_size",
@@ -1328,6 +1409,9 @@ class Domain:
         self.groups = [tuple(endpoints[i:i + degree])
                        for i in range(0, len(endpoints), degree)]
         self.engines = [DPEngine(gi, local_limit) for gi in range(len(self.groups))]
+        self.group_nodes = [tuple(sorted({node for node, _ in group})) for group in self.groups]
+        servers = sorted({node for nodes in self.group_nodes for node in nodes})
+        self.server_indices = {node: i for i, node in enumerate(servers)}
         self.peak_residents = 0
         self.available_us = 0
         self.last_compute_done = None
@@ -1579,6 +1663,7 @@ class DagWriter:
             defaultdict(lambda: PortCalendar(self.active_calendars)) for _ in range(3))
         self.counts, self.bytes = Counter(), Counter()
         self.physical_counts = Counter()
+        self.storage_flow_counts, self.storage_byte_counts = Counter(), Counter()
 
     def add(self, base, kind, stage, deps=(), release="", duration=0, **fields):
         if isinstance(deps, (list, tuple)) and len(deps) <= 1:
@@ -1699,6 +1784,8 @@ class DagWriter:
                 compute, storage = (dst, src) if read else (src, dst)
                 compute_calendar = calendars[compute]
                 storage_calendar = self.storage[storage]
+                self.storage_flow_counts[(stage, *storage)] += 1
+                self.storage_byte_counts[(stage, *storage)] += nbytes
                 flow_duration = self.flow_duration(nbytes)
                 start = ready
                 while True:
@@ -1752,20 +1839,117 @@ class DagWriter:
 
 
 class Placement:
-    """Use V14 placement scores; enforce independent local engine capacities.
-
-    P candidates are finite resources. Network scores are estimates only.
-    One D admission cohort shares a group; each member keeps it until retirement.
-    """
+    """Choose local engines within the capacity of each shared EP wave."""
     def __init__(self, model, dag, candidate_writer):
         self.model, self.dag, self.writer = model, dag, candidate_writer
         self.rr = {"P": 0, "D": 0}
         self.p_assignments = Counter()
         self.d_assignments = Counter()
 
+    def _admit(self, states, domain, engine, role):
+        engine.admit(states)
+        gi = engine.index
+        group_id = domain.group_id(gi)
+        prefix = role.lower()
+        binding = {f"{prefix}_tp_group": gi, f"{prefix}_service_domain": domain.id,
+                   f"{prefix}_tp_group_id": group_id, f"{prefix}_tp_endpoints": domain.groups[gi]}
+        for state in states:
+            state.update(binding)
+        if role == "D":
+            domain.residents.extend(states)
+            self.d_assignments[group_id] += len(states)
+        else:
+            self.p_assignments[group_id] += len(states)
+
+    def _spread_requests(self, admitted, domains, role, now, batch_id):
+        """Place FIFO requests and return the domains in their DAG emission order."""
+        if not admitted:
+            return []
+        prefill = role == "P"
+        groups = [(domain, engine) for domain in domains for engine in domain.engines]
+        group_work, domain_work, kv_bytes = Counter(), Counter(), Counter()
+        if prefill and any(engine.residents for _, engine in groups):
+            raise RuntimeError("previous Prefill local batches have not released")
+        if not prefill:
+            for domain, engine in groups:
+                group = (domain, engine)
+                for state in engine.residents:
+                    group_work[group] += self.model.request_local_compute_us(state, role)
+                    kv_bytes[group] += self._resident_kv_bytes(state)
+
+        batch_ids = {}
+        for state in admitted:
+            if not prefill and (state["token"] != 0 or "d_tp_group" in state):
+                raise RuntimeError("Only an unbound new Decode request may select a TP group")
+            work = self.model.request_local_compute_us(state, role)
+            choices = []
+            for group in groups:
+                domain, engine = group
+                if engine.slots:
+                    balance = domain_work[domain] + work if prefill else kv_bytes[group]
+                    score = (bool(engine.residents), group_work[group] + work, balance)
+                    choices.append((score, group))
+            if not choices:
+                raise RuntimeError(f"{role} admission exceeded all local engine capacities")
+            best_load = min(score for score, _ in choices)
+            ready, loads = self._read_forecast([state], role, now)
+            has_reads = any(loads)
+            rid = state["req"]["request_id"]
+            finalists = []
+            for score, group in choices:
+                if score != best_load:
+                    continue
+                domain, engine = group
+                gi = engine.index
+                estimated = self._read_finish(domain.groups[gi], ready, loads) if has_reads else now
+                group_rank = (gi - domain.rr) % len(domain.groups)
+                if prefill:
+                    rotation = ((domain.index - self.rr[role]) % self.model.p_domain_count, group_rank)
+                    tie = self._network_score(self.model.prefill_scheduler, role, domain, gi,
+                                              rid, estimated) + rotation
+                else:
+                    tie = (estimated, self._server_rank(domain, gi), group_rank)
+                finalists.append((tie, group, estimated))
+            tie, group, estimated = min(finalists, key=lambda candidate: candidate[0])
+            domain, engine = group
+            gi = engine.index
+            if domain not in batch_ids:
+                batch_ids[domain] = batch_id + len(batch_ids)
+            self.writer.writerow(dict(batch_id=batch_ids[domain], role=role, request_id=rid,
+                request_ids=json.dumps([rid]), service_domain=domain.id, tp_group_id=domain.group_id(gi),
+                tp_endpoints=json.dumps(domain.groups[gi]), compute_queue_us=0,
+                estimated_read_finish_us=estimated, score=json.dumps(best_load + tie), selected=1,
+                resident_requests=len(engine.residents), resident_kv_bytes="" if prefill else kv_bytes[group],
+                projected_local_compute_us=best_load[1], placement_policy=self.model.dp_placement))
+            self._admit([state], domain, engine, role)
+            group_work[group] += work
+            domain.rr = (gi + 1) % len(domain.groups)
+            if prefill:
+                domain_work[domain] += work
+                self.rr[role] = (domain.index + 1) % self.model.p_domain_count
+            else:
+                kv_bytes[group] += self._resident_kv_bytes(state)
+                self._advance_server_rotation(domain, gi)
+        return list(batch_ids)
+
+    def _resident_kv_bytes(self, state):
+        return (state["req"]["input_length"] + state["token"]) * self.model.kv_bytes_per_token
+
+    @staticmethod
+    def _server_rank(domain, gi):
+        return min((domain.server_indices[node] - domain.decode_server_rr) % len(domain.server_indices)
+                   for node in domain.group_nodes[gi])
+
+    @staticmethod
+    def _advance_server_rotation(domain, gi):
+        last_node = domain.group_nodes[gi][-1]
+        domain.decode_server_rr = (domain.server_indices[last_node] + 1) % len(domain.server_indices)
+
     def assign_prefill_requests(self, admitted, domains, now, batch_id):
         if not admitted:
             raise ValueError("cannot place an empty Prefill wave")
+        if self.model.dp_placement == "spread-first":
+            return self._spread_requests(admitted, domains, "P", now, batch_id)
         cap = self.model.p_max_num_seqs
         domain, gi = self.choose_batch(admitted[:cap], domains, "P", now, batch_id)
         if any(engine.residents for engine in domain.engines):
@@ -1777,20 +1961,14 @@ class Placement:
                 _, gi = self.choose_batch(cohort, [domain], "P", now, batch_id,
                                           exclude_groups=used)
             used.add(gi)
-            domain.engines[gi].admit(cohort)
-            for state in cohort:
-                state.update(p_tp_group=gi, p_service_domain=domain.id,
-                             p_tp_group_id=domain.group_id(gi), p_tp_endpoints=domain.groups[gi])
-                self.p_assignments[domain.group_id(gi)] += 1
-        return domain
+            self._admit(cohort, domain, domain.engines[gi], "P")
+        return [domain]
 
     def assign_decode_requests(self, admitted, domain, now, batch_id):
-        """Route FIFO cohorts to load-selected engines with sufficient slots.
-
-        The local limit is never multiplied into a single engine's batch size.
-        Existing requests never migrate. Recompute V14 load scores after each
-        new cohort so later placements see all earlier admissions.
-        """
+        """Admit new requests in order to the next shared EP step."""
+        if self.model.dp_placement == "spread-first":
+            self._spread_requests(admitted, [domain], "D", now, batch_id)
+            return
         offset = 0
         while offset < len(admitted):
             room = max(engine.slots for engine in domain.engines)
@@ -1798,14 +1976,12 @@ class Placement:
                 raise RuntimeError("Decode admission exceeded all local engine capacities")
             count = min(room, len(admitted) - offset)
             cohort = admitted[offset:offset + count]
-            self._assign_decode_cohort(cohort, domain, now, batch_id)
-            gi = cohort[0]["d_tp_group"]
-            domain.engines[gi].admit(cohort)
-            domain.residents.extend(cohort)
+            gi = self._choose_decode_cohort(cohort, domain, now, batch_id)
+            self._admit(cohort, domain, domain.engines[gi], "D")
             offset += count
 
-    def _assign_decode_cohort(self, admitted, domain, now, batch_id):
-        """Place all newly admitted requests together, once, without KV migration.
+    def _choose_decode_cohort(self, admitted, domain, now, batch_id):
+        """Choose one group for a legacy cohort, without KV migration.
 
         Lexicographic load: resident KV bytes, remaining decode steps,
         resident request count, predicted input-read completion, server KV
@@ -1813,53 +1989,34 @@ class Placement:
         Equal-load groups therefore spread across servers before reusing a
         loaded server. No write/calendar reservation is invented here.
         """
-        if not admitted:
-            return
         kv_load, work_load, counts, server_kv = Counter(), Counter(), Counter(), Counter()
-        group_nodes = [tuple(sorted({ep[0] for ep in group})) for group in domain.groups]
-        servers = sorted({node for nodes in group_nodes for node in nodes})
-        server_indices = {node: index for index, node in enumerate(servers)}
 
         def account(state):
             gi = state["d_tp_group"]
             if state["d_service_domain"] != domain.id or not 0 <= gi < len(domain.groups):
                 raise RuntimeError("Decode request is pinned outside its service domain")
-            kv = (state["req"]["input_length"] + state["token"]) * self.model.kv_bytes_per_token
+            kv = self._resident_kv_bytes(state)
             kv_load[gi] += kv
             work_load[gi] += state["req"]["output_length"] - state["token"]
             counts[gi] += 1
             # A spanning group charges the same group footprint to every
             # participating server; this is a placement score, not HBM usage.
-            for node in group_nodes[gi]:
+            for node in domain.group_nodes[gi]:
                 server_kv[node] += kv
 
         for state in domain.residents:
             account(state)
-        degree = domain.degree
-        bandwidth = min(self.model.storage_port_bandwidth_gbps,
-                        self.model.compute_port_bandwidth_gbps)
-        loads = [0] * degree
-        peer, has_reads = now, False
         for state in admitted:
             if state["token"] != 0 or "d_tp_group" in state:
                 raise RuntimeError("Only an unbound new Decode request may select a TP group")
-            for block in state["blocks"]:
-                has_reads = True
-                storage = self.model.choose_storage_endpoint(block["hash_id"])
-                peer = max(peer, self.dag.storage[storage].first_free(now, 1))
-                for rank in range(degree):
-                    _, size = split_exact(block["tokens"] * self.model.kv_bytes_per_token, degree, rank)
-                    loads[rank] += self.model.transfer_duration_us(size, bandwidth)
-        access = self.model.storage_latency_us if has_reads else 0
+        ready, loads = self._read_forecast(admitted, "D", now)
         candidates = []
         for gi, endpoints in enumerate(domain.groups):
             if domain.engines[gi].slots < len(admitted):
                 continue
-            estimated = max(self.dag.ingress[ep].first_free(peer + access, max(1, loads[rank]))
-                            + loads[rank] for rank, ep in enumerate(endpoints))
-            host_load = max(server_kv[node] for node in group_nodes[gi])
-            server_rank = min((server_indices[node] - domain.decode_server_rr) % len(servers)
-                              for node in group_nodes[gi])
+            estimated = self._read_finish(endpoints, ready, loads)
+            host_load = max(server_kv[node] for node in domain.group_nodes[gi])
+            server_rank = self._server_rank(domain, gi)
             score = (kv_load[gi], work_load[gi], counts[gi], estimated,
                      host_load, server_rank, (gi - domain.rr) % len(domain.groups))
             candidates.append((score, gi, estimated, host_load))
@@ -1876,22 +2033,17 @@ class Placement:
                 resident_requests=counts[gi], server_resident_kv_bytes=host_load,
                 placement_policy=self.model.decode_tp_assignment))
         _, gi, _, _ = best
-        for state in admitted:
-            state.update(d_tp_group=gi, d_service_domain=domain.id,
-                         d_tp_group_id=domain.group_id(gi), d_tp_endpoints=domain.groups[gi])
-            self.d_assignments[domain.group_id(gi)] += 1
         domain.rr = (gi + 1) % len(domain.groups)
-        domain.decode_server_rr = (server_indices[group_nodes[gi][-1]] + 1) % len(servers)
+        self._advance_server_rotation(domain, gi)
+        return gi
 
-    def choose_batch(self, states, domains, role, now, batch_id, pinned=None, exclude_groups=()):
-        policy = self.model.prefill_scheduler if role == "P" else self.model.decode_scheduler
-        candidates = []
+    def _read_forecast(self, states, role, now):
         degree = self.model.p_tp_degree if role == "P" else self.model.d_tp_degree
         # Logical traffic and producer readiness do not depend on which TP
         # group is scored. Compute them once, not once per 32/128 candidates.
         loads = [0] * degree
-        peer = now
-        has_reads = False
+        peer, has_reads = now, False
+        bandwidth = min(self.model.storage_port_bandwidth_gbps, self.model.compute_port_bandwidth_gbps)
         for state in states:
             if role == "D" and state["token"] != 0:
                 continue
@@ -1899,37 +2051,49 @@ class Placement:
                 if role == "P" and not block["hit"]:
                     continue
                 has_reads = True
-                storage = self.model.choose_storage_endpoint(block["hash_id"])
-                peer = max(peer, self.dag.storage[storage].first_free(now, 1))
+                for storage in self.model.storage_read_endpoints(
+                        block["hash_id"], state["req"]["request_id"],
+                        "PREFIX_READ" if role == "P" else "STORAGE_TO_D", degree,
+                        block["tokens"] * self.model.kv_bytes_per_token):
+                    peer = max(peer, self.dag.storage[storage].first_free(now, 1))
                 entry = block.get("producer_entry")
                 if role == "P" and entry and entry["producer"] is not None:
                     peer = max(peer, self.dag.finish[entry["producer"]])
                 for rank in range(degree):
                     _, n = split_exact(block["tokens"] * self.model.kv_bytes_per_token, degree, rank)
-                    loads[rank] += self.model.transfer_duration_us(n, min(
-                        self.model.storage_port_bandwidth_gbps,
-                        self.model.compute_port_bandwidth_gbps))
+                    loads[rank] += self.model.transfer_duration_us(n, bandwidth)
         access = self.model.storage_latency_us if has_reads else 0
-        for di, domain in enumerate(domains):
+        return peer + access, loads
+
+    def _read_finish(self, endpoints, ready, loads):
+        return max(self.dag.ingress[ep].first_free(ready, max(1, load)) + load
+                   for ep, load in zip(endpoints, loads))
+
+    def _network_score(self, policy, role, domain, gi, key, estimated):
+        if policy == "round-robin":
+            return ()
+        if policy == "random":
+            return (stable_hash_int(role, self.model.random_seed, key, domain.id, gi),)
+        if policy == "least-load":
+            return (max(self.dag.ingress[ep].last_finish() + self.dag.egress[ep].last_finish()
+                        for ep in domain.groups[gi]),)
+        return (estimated,)
+
+    def choose_batch(self, states, domains, role, now, batch_id, pinned=None, exclude_groups=()):
+        policy = self.model.prefill_scheduler if role == "P" else self.model.decode_scheduler
+        candidates = []
+        ready, loads = self._read_forecast(states, role, now)
+        for domain in domains:
             if domain.available_us > now:
                 continue
             indices = [pinned] if pinned is not None else range(len(domain.groups))
             for gi in indices:
                 if gi in exclude_groups:
                     continue
-                endpoints = domain.groups[gi]
-                estimated = max(self.dag.ingress[ep].first_free(peer + access, max(1, loads[r])) + loads[r]
-                                for r, ep in enumerate(endpoints))
+                estimated = self._read_finish(domain.groups[gi], ready, loads)
                 rr_rank = ((domain.index - self.rr[role]) % FIXED_SERVICE_DOMAIN_COUNT,
                            (gi - domain.rr) % len(domain.groups))
-                if policy == "round-robin":
-                    score = rr_rank
-                elif policy == "random":
-                    score = (stable_hash_int(role, self.model.random_seed, batch_id, domain.id, gi),)
-                elif policy == "least-load":
-                    score = (max(self.dag.ingress[ep].last_finish() + self.dag.egress[ep].last_finish() for ep in endpoints),)
-                else:
-                    score = (estimated,)
+                score = self._network_score(policy, role, domain, gi, batch_id, estimated) or rr_rank
                 candidates.append((score, rr_rank, domain, gi, estimated))
         if not candidates:
             raise RuntimeError("no available domain candidate")
@@ -2004,7 +2168,6 @@ class BatchBuilder:
     def network(self, base, state, domain, gi, stage, block, layer, deps, wave, token="", key=None):
         read = stage in {"PREFIX_READ", "STORAGE_TO_D"}
         key = block["hash_id"] if key is None else key
-        storage = self.model.choose_storage_endpoint(key)
         # Canonical address is (key, layer, byte range). P/D may have different
         # TP degrees without inventing incompatible per-rank storage objects.
         layer_bytes = self.model.layer_bytes(block["tokens"] * self.model.kv_bytes_per_token, layer)
@@ -2017,6 +2180,8 @@ class BatchBuilder:
             nbytes = q + int(rank < r)
             if nbytes == 0:
                 continue
+            storage = self.model.storage_access_endpoint(
+                key, state["req"]["request_id"], stage, layer, rank)
             src, dst = (storage, worker) if read else (worker, storage)
             members.append([rank, src[0], src[1], dst[0], dst[1], nbytes])
         return self.dag.add_group(self.owned(base, state), "NETWORK", stage, deps, common, members)
@@ -2038,8 +2203,7 @@ class BatchBuilder:
                 split_exact(self.model.layer_bytes(self.model.kv_bytes_per_token, layer), degree, rank)[1]
                 for layer in range(self.model.num_layers)) for rank in range(degree)]
         key = f"decode:{state['req']['request_id']}:output"
-        storage = self.model.choose_storage_endpoint(key)
-        common = dict(dst_node=storage[0], dst_port=storage[1], storage_read_latency_us=0,
+        common = dict(storage_read_latency_us=0,
             layer_index=-1, block_index=-1, decode_token_index=tokens - 1,
             storage_key=key, kv_extent_kind="all_output_tokens_all_layers",
             kv_token_offset=0, kv_token_bytes=self.model.kv_bytes_per_token,
@@ -2048,6 +2212,8 @@ class BatchBuilder:
         for rank, worker in enumerate(domain.groups[gi]):
             nbytes = self.token_shards[degree][rank] * tokens
             if nbytes:
+                storage = self.model.storage_access_endpoint(
+                    key, state["req"]["request_id"], "DECODE_WRITE", -1, rank)
                 members.append([rank, worker[0], worker[1], storage[0], storage[1], nbytes])
         return self.dag.add_group(self.owned(base, state), "NETWORK", "DECODE_WRITE",
                                   [compute_done], common, members)
@@ -2285,6 +2451,7 @@ def _generate(reqs, model, out_dir, warmup=0, prewarm_ratio=0, rounding="ceil", 
     cache, states, waiting_p, waiting_d = {}, {}, [], []
     domains_p = [Domain(g, model.p_tp_degree, model.p_max_num_seqs) for g in model.p_groups]
     domains_d = [Domain(g, model.d_tp_degree, model.d_max_num_seqs) for g in model.d_groups]
+    spread_first = model.dp_placement == "spread-first"
     events, event_id = [], 0
 
     def event(at, kind, payload=None):
@@ -2438,24 +2605,29 @@ def _generate(reqs, model, out_dir, warmup=0, prewarm_ratio=0, rounding="ceil", 
                 elif kind == "REQUEST_DONE":
                     retire(payload)
                 # RESOURCE_FREE simply provides a scheduling wakeup.
-            while waiting_p and any(d.available_us <= now for d in domains_p):
+            while waiting_p:
+                available = [domain for domain in domains_p if domain.available_us <= now]
+                if not available:
+                    break
+                capacity = model.p_domain_slot_bound * (len(available) if spread_first else 1)
                 batch = []
                 for state in waiting_p:
                     if eligible(state):
                         batch.append(state)
-                        if len(batch) == model.p_domain_slot_bound:
+                        if len(batch) == capacity:
                             break
                 if not batch:
                     break
-                domain = placement.assign_prefill_requests(batch, domains_p, now, builder.batch_id)
-                batch = domain.local_wave("P")
-                heartbeat("PREFILL_BUILD", builder.batch_id, len(batch), force=True)
-                free = builder.prefill(batch, domain, now)
+                planned = placement.assign_prefill_requests(batch, available, now, builder.batch_id)
+                for domain in planned:
+                    wave = domain.local_wave("P")
+                    heartbeat("PREFILL_BUILD", builder.batch_id, len(wave), force=True)
+                    free = builder.prefill(wave, domain, now)
+                    event(dag.finish[free], "RESOURCE_FREE")
+                    for state in wave:
+                        event(dag.finish[state["p_done"]], "P_READY", state)
                 selected = {id(s) for s in batch}
                 waiting_p = [s for s in waiting_p if id(s) not in selected]
-                event(dag.finish[free], "RESOURCE_FREE")
-                for state in batch:
-                    event(dag.finish[state["p_done"]], "P_READY", state)
             for domain in domains_d:
                 if domain.available_us > now:
                     continue
@@ -2485,6 +2657,12 @@ def _generate(reqs, model, out_dir, warmup=0, prewarm_ratio=0, rounding="ceil", 
             implementation_revision=VERSION, max_dependency_fanin=MAX_DEPENDENCY_FANIN,
             base_implementation_revision="v14.7-cohort-pinned-decode-tp-20261020",
             physical_tp_task_counts=dict(dag.physical_counts),
+            storage_node_policy="legacy block-key endpoint hash; node component preserved",
+            storage_port_policy="rank-round-robin-v1: hash(seed,request,key,stage)+layer+rank",
+            storage_port_selection_seed=model.storage_port_seed,
+            storage_access=[dict(stage=stage, node=node, port=port,
+                                 flows=count, bytes=dag.storage_byte_counts[(stage, node, port)])
+                            for (stage, node, port), count in sorted(dag.storage_flow_counts.items())],
             network_rows=sum(dag.counts.get(k, 0) for k in dag.bytes),
             expanded_network_flows=sum(dag.physical_counts.get(k, 0) for k in dag.bytes),
             tp_representation="logical ALL-completion rows; exact rank members and ordered endpoint forecasts",
@@ -2492,7 +2670,7 @@ def _generate(reqs, model, out_dir, warmup=0, prewarm_ratio=0, rounding="ceil", 
             compute_concurrency=model.compute_concurrency, total_accelerators=model.total_accelerators,
             p_service_domains=model.p_domain_count, d_service_domains=model.d_domain_count,
             prefill_tp=model.p_tp_degree, decode_tp=model.d_tp_degree, ep=model.ep_degree,
-            batch_limit_scope="per-attention-DP-engine",
+            batch_limit_scope="per-attention-DP-engine", dp_placement=model.dp_placement,
             prefill_dp_degree=model.p_dp_degree, decode_dp_degree=model.d_dp_degree,
             prefill_domain_slot_upper_bound=model.p_domain_slot_bound,
             decode_domain_slot_upper_bound=model.d_domain_slot_bound,
@@ -2564,11 +2742,17 @@ def _generate(reqs, model, out_dir, warmup=0, prewarm_ratio=0, rounding="ceil", 
                 "RMSNorm/LayerNorm, RoPE, softmax, activation/ReLU, Top-K selection, residuals, and TP/EP communication"
                 if model.prefill_compute_mode == "glm51_flops" else "not applicable"
             ),
-            worker_placement="P: V14 policy selects a domain and bounded local TP cohorts; D: V14 load scores select locally available engines; requests pinned until completion",
+            worker_placement=(
+                "P: spread across available EP domains and local engines; D: spread on admission and pin until final Compute"
+                if spread_first else
+                "P: V14 policy selects a domain and bounded local TP cohorts; D: V14 load scores select locally available engines; requests pinned until completion"),
             prefill_tp_admissions_by_group=dict(placement.p_assignments),
             decode_tp_assignment=model.decode_tp_assignment,
             decode_tp_admissions_by_group=dict(placement.d_assignments),
-            decode_tp_load_score="resident KV bytes; remaining steps; request count; input-read forecast; server KV load; rotating server/group tie-breaks",
+            decode_tp_load_score=(
+                "empty engine first; projected next-step local compute; resident KV bytes; input-read forecast; rotating server/group tie-breaks"
+                if spread_first else
+                "resident KV bytes; remaining steps; request count; input-read forecast; server KV load; rotating server/group tie-breaks"),
             cache_policy="v13-arrival-snapshot-inflight-wait; queued producers reserved",
             same_timestamp_cache="shared pre-insert snapshot; no intra-batch reuse",
             storage_layout="canonical input block/layer ranges; output token rank gathers layer ranges",
@@ -2598,15 +2782,17 @@ def generate(reqs, model, out_dir, warmup=0, prewarm_ratio=0, rounding="ceil", p
         effective = copy.deepcopy(model.config)
         effective.pop("v14_effective", None)
         effective.setdefault("kv_delivery", {}).setdefault("layer_pipeline", {})["storage_to_d_streaming"] = False
+        scheduler = effective.setdefault("scheduler", {})
+        scheduler["dp_placement"] = model.dp_placement
         for phase, limit in (("prefill", model.p_max_num_seqs), ("decode", model.d_max_num_seqs)):
-            settings = effective.setdefault("scheduler", {}).setdefault(phase, {})
+            settings = scheduler.setdefault(phase, {})
             settings["max_batch_size"] = limit
             settings["max_batch_size_per_dp_engine"] = limit
             settings.pop("max_batch_size_per_dp_rank", None)
         effective["v15_effective"] = {k: summary[k] for k in (
             "prefill_tp", "decode_tp", "ep", "prefill_max_batch", "decode_max_batch",
             "prefill_max_batch_tokens", "compute_concurrency", "cache_policy", "decode_tp_assignment",
-            "batch_limit_scope", "prefill_dp_degree", "decode_dp_degree",
+            "batch_limit_scope", "dp_placement", "prefill_dp_degree", "decode_dp_degree",
             "prefill_domain_slot_upper_bound", "decode_domain_slot_upper_bound", "dp_compute_model",
             "prefill_compute_model", "decode_compute_model", "prefill_npu_peak_flops",
             "prefill_npu_peak_ops_per_sec", "prefill_npu_model", "prefill_npu_precision", "prefill_npu_peak_unit",
@@ -2614,7 +2800,8 @@ def generate(reqs, model, out_dir, warmup=0, prewarm_ratio=0, rounding="ceil", p
             "prefill_compute_time_interpretation", "prefill_efficiency_assumption",
             "prefill_compute_efficiency",
             "decode_compute_efficiency", "decode_shared_expert_tp_degree", "decode_context_convention",
-            "decode_input_read_policy",
+            "decode_input_read_policy", "storage_node_policy", "storage_port_policy",
+            "storage_port_selection_seed",
             "indexer_key_cache_resident")}
         (Path(temporary) / "effective_config.json").write_text(
             json.dumps(effective, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -2647,6 +2834,8 @@ def main():
                         help="always write one decode_compute.csv row per batch; layer additionally writes per-layer FLOPs detail")
     parser.add_argument("--prefill-max-batch", type=int, help="Local BS per Prefill DP engine")
     parser.add_argument("--decode-max-batch", type=int, help="Local resident BS per Decode DP engine")
+    parser.add_argument("--dp-placement", choices=("legacy", "spread-first"),
+                        help="Override scheduler.dp_placement for both Prefill and Decode")
     parser.add_argument("--progress-every", type=int, default=1000, help="0 disables progress; updates per scheduling event")
     parser.add_argument("--no-progress", action="store_true")
     parser.add_argument("--progress-interval", type=float, default=0.5)
@@ -2660,6 +2849,8 @@ def main():
         for key in ("prefill_scheduler", "decode_scheduler", "random_seed"):
             if getattr(args, key) is not None:
                 cfg.setdefault("scheduling", {})[key] = getattr(args, key)
+        if args.dp_placement is not None:
+            cfg.setdefault("scheduler", {})["dp_placement"] = args.dp_placement
         for phase, value in (("prefill", args.prefill_max_batch), ("decode", args.decode_max_batch)):
             if value is not None:
                 settings = cfg.setdefault("scheduler", {}).setdefault(phase, {})

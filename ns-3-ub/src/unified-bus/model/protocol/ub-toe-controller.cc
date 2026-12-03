@@ -72,7 +72,8 @@ UbToeController::Configure(const std::string& casePath,
                            const std::string& outputDir,
                            ReconfigurationMode reconfigurationMode,
                            CutoverMode cutoverMode,
-                           int32_t maxPrefillRemove)
+                           int32_t maxPrefillRemove,
+                           bool recomputeOnce)
 {
     NS_ABORT_MSG_IF(!UbToeSolver::IsAvailable(), "ToE requires the in-process HiGHS backend");
     NS_ABORT_MSG_IF(intervalSeconds <= 0 || historyWindows == 0 || mluSlack < 0 ||
@@ -91,6 +92,7 @@ UbToeController::Configure(const std::string& casePath,
                     "selective ToE reconfiguration requires --toe-mode=only");
     m_selective = mode == Mode::ONLY && reconfigurationMode != ReconfigurationMode::GLOBAL;
     m_intervalSeconds = intervalSeconds;
+    m_recomputeOnce = recomputeOnce;
     m_historyWindows = historyWindows;
     m_mluSlack = mluSlack;
     m_switchDelay = Seconds(switchDelaySeconds);
@@ -197,8 +199,16 @@ UbToeController::Configure(const std::string& casePath,
     }
     WriteCircuits(m_currentCircuits, "initial");
     m_windowEvent = Simulator::Schedule(Seconds(30), &UbToeController::SampleWindow, this);
-    m_recomputeEvent = Simulator::Schedule(Seconds(intervalSeconds) + NanoSeconds(1),
-                                            &UbToeController::Recompute, this);
+    ScheduleRecompute();
+}
+
+void UbToeController::ScheduleRecompute()
+{
+    if (m_enabled && !m_paused && (!m_recomputeOnce || m_epoch == 0))
+    {
+        m_recomputeEvent = Simulator::Schedule(Seconds(m_intervalSeconds) + NanoSeconds(1),
+                                               &UbToeController::Recompute, this);
+    }
 }
 
 void UbToeController::SampleWindow()
@@ -229,6 +239,7 @@ void UbToeController::OnNewDataPacket(uint32_t sourceHost, uint16_t sourcePort,
     if (m_paused && !PauseNewBusinessData(sourceHost, sourcePort,
                                           destinationHost, destinationPort))
         m_unpausedPayloadBytes += payloadBytes;
+    if (m_recomputeOnce && m_epoch != 0) return;
     auto src = m_hostPortToLeaf.find({sourceHost, sourcePort});
     auto dst = m_hostPortToLeaf.find({destinationHost, destinationPort});
     if (src == m_hostPortToLeaf.end() || dst == m_hostPortToLeaf.end() ||
@@ -305,6 +316,12 @@ void UbToeController::Recompute()
                        << ",1,solver_input\n";
             }
         }
+    }
+    if (m_recomputeOnce)
+    {
+        Simulator::Cancel(m_windowEvent);
+        m_windows.clear();
+        m_history.clear();
     }
     try
     {
@@ -386,9 +403,7 @@ void UbToeController::Recompute()
         errors << std::setprecision(12) << Simulator::Now().GetSeconds() << ','
                << error.what() << '\n';
     }
-    if (m_enabled && !m_paused)
-        m_recomputeEvent = Simulator::Schedule(Seconds(m_intervalSeconds) + NanoSeconds(1),
-                                                &UbToeController::Recompute, this);
+    ScheduleRecompute();
 }
 
 void UbToeController::WriteSummary(const UbToeSolver::Result& result, const char* status)
@@ -671,8 +686,7 @@ void UbToeController::ResumeTraffic()
         auto port = DynamicCast<UbPort>(NodeList::GetNode(nodeId)->GetDevice(portId));
         if (port) port->TriggerTransmit();
     }
-    m_recomputeEvent = Simulator::Schedule(Seconds(m_intervalSeconds) + NanoSeconds(1),
-                                            &UbToeController::Recompute, this);
+    ScheduleRecompute();
 }
 
 void UbToeController::ApplyReconfiguration()

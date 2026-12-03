@@ -34,7 +34,8 @@ class UbToeController
                    const std::string& outputDir,
                    ReconfigurationMode reconfigurationMode = ReconfigurationMode::AUTO,
                    CutoverMode cutoverMode = CutoverMode::DRAIN,
-                   int32_t maxPrefillRemove = -1); // Per Prefill-incident leaf pair, per epoch.
+                   int32_t maxPrefillRemove = -1,
+                   bool recomputeOnce = false);
     void Disable();
     bool Enabled() const { return m_enabled; }
     bool LossyCutoverEnabled() const { return m_enabled && m_cutoverMode == CutoverMode::LOSSY; }
@@ -57,6 +58,7 @@ class UbToeController
     using Windows = std::map<uint64_t, std::map<Od, uint64_t>>;
     using PortPair = UbToeReconfiguration::Circuit;
     UbToeController() = default;
+    void ScheduleRecompute();
     void Recompute();
     void SampleWindow();
     void BeginReconfiguration(const UbToeSolver::Topology& target,
@@ -84,9 +86,10 @@ class UbToeController
     std::string m_casePath;
     std::string m_outputDir;
     double m_intervalSeconds{300.0};
+    bool m_recomputeOnce{false};
     uint32_t m_historyWindows{20};
     double m_mluSlack{0.01};
-    int32_t m_maxPrefillRemove{-1};
+    int32_t m_maxPrefillRemove{-1}; // Per Prefill-incident leaf pair, per epoch.
     double m_currentPredictedMlu{0};
     double m_plannedPredictedMlu{0};
     Time m_switchDelay{Seconds(0)};

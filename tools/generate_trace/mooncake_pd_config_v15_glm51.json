@@ -13,6 +13,7 @@
     "ep": 256
   },
   "scheduler": {
+    "dp_placement": "spread-first",
     "domain_max_concurrent_batches": 1,
     "cache_policy": "v13-arrival-snapshot-inflight-wait",
     "prefill": {
@@ -159,7 +160,8 @@
       11
     ],
     "port_bandwidth_gbps": 400,
-    "placement_policy": "hash_based"
+    "placement_policy": "hash_based",
+    "port_selection_seed": 1
   },
   "scheduling": {
     "prefill_scheduler": "ttft-aware",
