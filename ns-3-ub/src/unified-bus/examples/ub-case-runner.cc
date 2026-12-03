@@ -73,6 +73,7 @@ struct QuickExampleOptions
     std::string toeReconfiguration = "auto";
     std::string toeCutover = "drain";
     double toeRecomputeSeconds = 300.0;
+    bool toeRecomputeOnce = false;
     uint32_t toeHistoryWindows = 20;
     double toeMluSlack = 0.01;
     std::string toeMaxPrefillRemoveArg;
@@ -550,7 +551,8 @@ BuildScenarioFromConfig(const QuickExampleOptions& options, const RuntimeSelecti
                 : UbToeController::ReconfigurationMode::AUTO,
             options.toeCutover == "lossy" ? UbToeController::CutoverMode::LOSSY
                                           : UbToeController::CutoverMode::DRAIN,
-            options.toeMaxPrefillRemove);
+            options.toeMaxPrefillRemove,
+            options.toeRecomputeOnce);
     }
     UbUtils::Get()->CreateTp(configPath + "/transport_channel.csv");
     UbUtils::Get()->TopoTraceConnect();
@@ -597,6 +599,7 @@ BuildScenarioFromConfig(const QuickExampleOptions& options, const RuntimeSelecti
         replay.Metadata("te_s", precise(options.teS));
         replay.Metadata("te_max_transit_ratio", precise(options.teMaxTransitRatio));
         replay.Metadata("toe_recompute_seconds", precise(options.toeRecomputeSeconds));
+        replay.Metadata("toe_recompute_once", options.toeRecomputeOnce ? "1" : "0");
         replay.Metadata("toe_history_windows", std::to_string(options.toeHistoryWindows));
         replay.Metadata("toe_mlu_slack", precise(options.toeMluSlack));
         replay.Metadata("te_max_weight_step", precise(options.teMaxWeightStep));
@@ -938,6 +941,8 @@ QuickExampleOptions ParseOptions(int argc, char* argv[])
                  options.toeReconfiguration);
     cmd.AddValue("toe-recompute-seconds", "ToE topology recomputation interval (default 300s)",
                  options.toeRecomputeSeconds);
+    cmd.AddValue("toe-recompute-once", "Run only the first scheduled ToE topology optimization",
+                 options.toeRecomputeOnce);
     cmd.AddValue("toe-history-windows", "ToE lookback in complete 30s windows (default 20)",
                  options.toeHistoryWindows);
     cmd.AddValue("toe-mlu-slack",
@@ -1062,6 +1067,11 @@ QuickExampleOptions ParseOptions(int argc, char* argv[])
     {
         std::cerr << "--toe-mode must be off, only, or te" << std::endl;
         std::exit(1);
+    }
+    if (options.toeRecomputeOnce && options.toeMode == "off")
+    {
+        std::cerr << "--toe-recompute-once requires --toe-mode=only or te" << std::endl;
+        std::exit(EXIT_FAILURE);
     }
     if (!casePathArg.empty() && !positionalCasePath.empty() &&
         NormalizeCasePath(casePathArg) != NormalizeCasePath(positionalCasePath))

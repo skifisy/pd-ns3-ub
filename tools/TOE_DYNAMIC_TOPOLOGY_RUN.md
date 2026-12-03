@@ -96,6 +96,7 @@ ToE 仅支持单进程、单线程：不要通过 `mpirun` 启动，也不要传
 | `--toe-mode` | `off` | `off`、`only` 或 `te` |
 | `--toe-reconfiguration` | `auto` | `only` 自动局部暂停，`te` 自动全局排空；可指定 `global`，或仅在 `only` 下指定 `selective` |
 | `--toe-recompute-seconds` | `300` | 拓扑优化周期，单位秒 |
+| `--toe-recompute-once` | `0` | 设为 `1` 时只执行首轮拓扑优化。适用于 `--toe-mode=only` 或 `te` |
 | `--toe-history-windows` | `20` | 预测取最近多少个完整的 30 秒窗口，必须大于 0 |
 | `--toe-mlu-slack` | `0.01` | 允许 MLU 相对最优值放宽的比例，范围 `[0,1]`；在此范围内优先减少电路改动 |
 | `--toe-switch-delay-seconds` | `0` | 排空后额外等待的 OCS 重配置时延，单位秒 |
@@ -109,6 +110,15 @@ ToE 仅支持单进程、单线程：不要通过 `mpirun` 启动，也不要传
 ```
 
 注意：窗口长度固定为 30 秒，`--toe-history-windows=10` 表示最多回看 5 分钟。缩短拓扑重算周期不会改变窗口长度。
+
+例如，先观察一个完整的 30 秒窗口，在约 30 秒时执行一轮 ToE，并将该轮结束时的拓扑保留至仿真结束：
+
+```bash
+./ns3 run \
+  'scratch/ub-quick-example --case-path=scratch/mooncake_pd_ocs --toe-mode=only --toe-recompute-seconds=30 --toe-history-windows=1 --toe-recompute-once=1'
+```
+
+首次决策仍在 `--toe-recompute-seconds` 指定时刻加 1 ns 触发。从 `topology.csv` 加载的初始拓扑用于观测阶段。首轮求解后如需切换，按对应的重配流程执行。若求解结果无需改链、求解失败或排空超时，后续继续使用当时的拓扑。`--toe-mode=te` 下，Jupiter TE 继续周期性更新 WCMP 权重。使用 `--replay` 时可在 `replay_run.csv` 中检查 `toe_recompute_once`。
 
 ## 7. 输出和结果检查
 
