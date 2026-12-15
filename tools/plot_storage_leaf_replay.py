@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Export all directed Storage -> Prefill/Decode Leaf-pair replay trends.
+"""Compare ECMP, TE and TOE Storage -> Prefill/Decode Leaf-pair replay trends.
 
 Run from any directory:
-    python3 tools/plot_storage_leaf_replay.py --case-dir /data/ECMP
+    python3 tools/plot_storage_leaf_replay.py --ecmp-dir /data/ECMP --te-dir /data/TE --toe-dir /data/TOE
 
 See tools/replay_dashboard/README.md for the replay telemetry definition.
 No dashboard server, SQLite cache, or new simulation run is required.
@@ -30,8 +30,8 @@ def log_path(case_dir, replay_dir=None):
         if exists_csv(path):
             return path
     raise FileNotFoundError(
-        "replay_link_samples.csv[.gz] not found; use --replay-dir "
-        "or collect telemetry with --replay in the simulation"
+        f"replay_link_samples.csv[.gz] not found in {candidates}; "
+        "override the scheme replay directory or collect with --replay"
     )
 
 
@@ -191,28 +191,42 @@ def load_samples(path, pairs):
     return edges, rates, capacities
 
 
-def trim_index(values, keep_leading_zero=False):
-    """Trim only the contiguous measured-zero prefix of a positive series.
+SCHEMES = ("ECMP", "TE", "TOE")
+COLORS = dict(zip(SCHEMES, ("#75889b", "#267cae", "#8264b3")))
 
-    Missing samples are not zero. Retain an all-zero or unobserved pair's full
-    time range to document its lack of traffic and capacity history.
+
+def comparison_range(series, keep_leading_zero=False):
+    """Return a shared absolute-time range for a pair across all schemes.
+
+    A prefix is removable only while every scheme has measured zero traffic.
+    Different starts, missing windows and early termination are not zero.
+    Retain the entire range for a pair with no positive measured traffic.
+    Each scheme keeps its own native sample boundaries.
     """
-    if keep_leading_zero or not any(v > 0 for v in values):
-        return 0
-    index = 0
-    while index < len(values) and values[index] == 0:
-        index += 1
-    return index
+    start = min(times[0] for times, _ in series)
+    end = max(times[-1] for times, _ in series)
+    if keep_leading_zero or not any(v > 0 for _, values in series for v in values):
+        return start, end
+    if any(times[0] != start for times, _ in series):
+        return start, end
+    stops = []
+    for times, values in series:
+        index = 0
+        while index < len(values) and values[index] == 0:
+            index += 1
+        stops.append(times[index])
+    return min(stops), end
 
 
-def export_plots(out_dir, pairs, edges, rates, capacities, scale=1.0,
-                 keep_leading_zero=False, dpi=150):
+def export_plots(out_dir, pairs, cases, scale=1.0,
+                 keep_leading_zero=False, dpi=150, layout="overlay"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import numpy as np
 
-    times = np.asarray(edges)
+    if tuple(cases) != SCHEMES:
+        raise ValueError("Expected ECMP, TE and TOE cases in that order")
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = []
     for pair, role in pairs.items():
@@ -221,47 +235,68 @@ def export_plots(out_dir, pairs, edges, rates, capacities, scale=1.0,
         folder = out_dir / group
         folder.mkdir(exist_ok=True)
         output = folder / f"L{src}_to_L{dst}.png"
-        rate = np.asarray(rates[pair]) * scale
-        capacity = np.asarray(capacities[pair]) * scale
-        if np.isinf(rate).any() or np.isinf(capacity).any():
-            raise ValueError("Display scale produces infinite rate or capacity")
-        first = trim_index(rate, keep_leading_zero)
-        observed = np.isfinite(rate)
-        positive = rate > 0
-        status = ("active" if positive.any() else
-                  "zero_observed" if observed.any() else "unobserved")
-        fig, ax = plt.subplots(figsize=(10, 3.1))
+        data = {}
+        for scheme, (edges, rates, capacities) in cases.items():
+            times = np.asarray(edges)
+            rate = np.asarray(rates[pair]) * scale
+            capacity = np.asarray(capacities[pair]) * scale
+            if np.isinf(rate).any() or np.isinf(capacity).any():
+                raise ValueError("Display scale produces infinite rate or capacity")
+            data[scheme] = (times, rate, capacity)
+        start, end = comparison_range(
+            [(t, r) for t, r, _ in data.values()], keep_leading_zero)
+        row = {
+            "src_leaf": src, "dst_leaf": dst, "direction": group,
+            "plot_start_s": start, "plot_end_s": end,
+            "image": str(output.relative_to(out_dir)),
+        }
+        stacked = layout == "stacked"
+        fig, axes = plt.subplots(3 if stacked else 1, 1, squeeze=False,
+                                 sharex=True, sharey=True,
+                                 figsize=(12, 7.2 if stacked else 3.9))
         try:
-            # stairs uses exact interval boundaries, including shortened TOE windows.
-            ax.stairs(rate[first:], times[first:], baseline=None,
-                      color="#267cae", linewidth=1.2, label="Tx wire rate")
-            ax.stairs(capacity[first:], times[first:], baseline=None,
-                      color="#75889b", linestyle="--", linewidth=1,
-                      label="Link capacity")
-            ax.set(xlim=(times[first], times[-1]), ylim=(0, None),
-                   xlabel="Simulation time (s)", ylabel="Gbps",
-                   title=f"Storage L{src} -> {role.capitalize()} L{dst}")
-            ax.grid(axis="y", alpha=0.22)
-            ax.legend(loc="upper right", fontsize=8)
-            if status != "active":
-                ax.text(0.01, 0.95,
-                        "No positive traffic observed" if observed.any()
-                        else "No measured traffic samples",
-                        transform=ax.transAxes, va="top", fontsize=9)
+            for i, (scheme, (times, rate, capacity)) in enumerate(data.items()):
+                ax = axes[i if stacked else 0, 0]
+                observed = np.isfinite(rate)
+                positive = rate > 0
+                status = ("active" if positive.any() else
+                          "zero_observed" if observed.any() else "unobserved")
+                prefix = scheme.lower()
+                row.update({
+                    f"{prefix}_status": status,
+                    f"{prefix}_first_positive_s": (
+                        times[np.flatnonzero(positive)[0]] if positive.any() else ""),
+                    f"{prefix}_peak_tx_gbps": (
+                        float(rate[observed].max()) if observed.any() else ""),
+                    f"{prefix}_measured_windows": int(observed.sum()),
+                })
+                # Slice only the hidden prefix. Keep the interval containing
+                # the shared start even when another case has split boundaries.
+                first = max(0, int(np.searchsorted(times, start, side="right")) - 1)
+                first = min(first, len(rate) - 1)
+                color = COLORS[scheme]
+                ax.stairs(rate[first:], times[first:], baseline=None,
+                          color=color, linewidth=1.2, label=f"{scheme} Tx")
+                ax.stairs(capacity[first:], times[first:], baseline=None,
+                          color=color, linestyle="--", linewidth=1,
+                          label=f"{scheme} capacity")
+                if stacked:
+                    ax.set_title(scheme, loc="left", fontsize=10)
+                    if status != "active":
+                        ax.text(0.01, 0.9, status.replace("_", " "),
+                                transform=ax.transAxes, fontsize=9)
+            for ax in axes[:, 0]:
+                ax.set(xlim=(start, end), ylim=(0, None), ylabel="Gbps")
+                ax.grid(axis="y", alpha=0.22)
+                ax.legend(loc="upper right", fontsize=8,
+                          ncol=2 if stacked else 3)
+            axes[-1, 0].set_xlabel("Simulation time (s)")
+            fig.suptitle(f"Storage L{src} -> {role.capitalize()} L{dst}")
             fig.tight_layout()
             fig.savefig(output, dpi=dpi)
         finally:
             plt.close(fig)
-        summary.append({
-            "src_leaf": src, "dst_leaf": dst, "direction": group,
-            "status": status, "plot_start_s": times[first],
-            "plot_end_s": times[-1],
-            "first_positive_s": times[np.flatnonzero(positive)[0]] if positive.any() else "",
-            "peak_tx_gbps": float(rate[observed].max()) if observed.any() else "",
-            "measured_windows": int(observed.sum()),
-            "trimmed_zero_windows": first,
-            "image": str(output.relative_to(out_dir)),
-        })
+        summary.append(row)
     with (out_dir / "index.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(summary[0]))
         writer.writeheader()
@@ -271,14 +306,16 @@ def export_plots(out_dir, pairs, edges, rates, capacities, scale=1.0,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case-dir", type=Path, required=True,
-                        help="Simulation case directory (node.csv, topology.csv, replay/)")
-    parser.add_argument("--replay-dir", type=Path,
-                        help="Override directory containing replay_link_samples.csv[.gz]")
+    for scheme in SCHEMES:
+        name = scheme.lower()
+        parser.add_argument(f"--{name}-dir", type=Path, required=True,
+                            help=f"{scheme} simulation case directory")
+        parser.add_argument(f"--{name}-replay-dir", type=Path,
+                            help=f"Override {scheme} replay log directory")
     parser.add_argument("--topology-dir", type=Path,
-                        help="Override directory containing node.csv and topology.csv")
+                        help="Shared topology directory if case topology is missing")
     parser.add_argument("--out-dir", type=Path,
-                        help="Default: CASE_DIR/output/storage_leaf_replay")
+                        help="Default: ECMP_DIR/output/storage_leaf_replay_compare")
     parser.add_argument("--throughput-scale", type=float, default=1.0,
                         help="Same display multiplier as replay manifest throughputScale")
     parser.add_argument("--storage-leaves", type=parse_ids, help="Example: 53-56")
@@ -286,6 +323,8 @@ def main():
     parser.add_argument("--decode-leaves", type=parse_ids, help="Example: 49-52")
     parser.add_argument("--keep-leading-zero", action="store_true",
                         help="Keep the original common simulation time range")
+    parser.add_argument("--layout", choices=("overlay", "stacked"), default="overlay",
+                        help="Overlay all schemes or stack three panels with shared axes")
     parser.add_argument("--dpi", type=int, default=150)
     args = parser.parse_args()
     if not math.isfinite(args.throughput_scale) or args.throughput_scale <= 0:
@@ -296,20 +335,34 @@ def main():
     if any(overrides) and not all(overrides):
         parser.error("Specify all three Leaf groups, or none for automatic detection")
     try:
-        path = log_path(args.case_dir, args.replay_dir)
-        topology = read_topology(args.topology_dir or args.case_dir)
-        groups = leaf_roles(topology, overrides if all(overrides) else None)
-        pairs = target_pairs(groups)
-        edges, rates, capacities = load_samples(path, pairs)
-        out = args.out_dir or args.case_dir / "output" / "storage_leaf_replay"
-        summary = export_plots(out, pairs, edges, rates, capacities,
-                               args.throughput_scale, args.keep_leading_zero, args.dpi)
+        groups = None
+        cases = {}
+        paths = {}
+        for scheme in SCHEMES:
+            name = scheme.lower()
+            case_dir = getattr(args, f"{name}_dir")
+            path = log_path(case_dir, getattr(args, f"{name}_replay_dir"))
+            topology_dir = case_dir
+            if not all(exists_csv(case_dir / file) for file in ("node.csv", "topology.csv")):
+                topology_dir = args.topology_dir or case_dir
+            topology = read_topology(topology_dir)
+            roles = leaf_roles(topology, overrides if all(overrides) else None)
+            if groups is None:
+                groups = roles
+                pairs = target_pairs(groups)
+            elif roles != groups:
+                raise ValueError(f"{scheme}: Leaf roles/IDs differ from ECMP")
+            paths[scheme] = path
+            print(f"Reading {scheme}: {path}", flush=True)
+            cases[scheme] = load_samples(path, pairs)
+        out = args.out_dir or args.ecmp_dir / "output" / "storage_leaf_replay_compare"
+        summary = export_plots(out, pairs, cases, args.throughput_scale,
+                               args.keep_leading_zero, args.dpi, args.layout)
     except (OSError, ValueError, KeyError, ImportError) as exc:
         parser.exit(1, f"Error: {exc}\n")
-    print(f"Input: {path}")
     for role in ("storage", "prefill", "decode"):
         print(f"{role}: {sorted(groups[role])}")
-    print(f"Exported {len(summary)} directed Leaf-pair plots to {out}")
+    print(f"Exported {len(summary)} three-scheme Leaf-pair plots to {out}")
     print(f"Index: {out / 'index.csv'}")
 
 
