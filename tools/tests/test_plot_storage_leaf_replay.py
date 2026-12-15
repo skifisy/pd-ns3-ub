@@ -14,7 +14,7 @@ sys.path.insert(0, str(TOOLS))
 
 from plot_storage_leaf_replay import (
     export_plots, leaf_roles, load_samples, log_path, parse_ids,
-    target_pairs, trim_index,
+    target_pairs, comparison_range, SCHEMES,
 )
 from replay_dashboard.topology import read_topology
 
@@ -38,13 +38,23 @@ class StorageLeafReplayTests(unittest.TestCase):
         self.assertEqual(list(pairs.values()).count("decode"), 16)
         self.assertEqual(parse_ids("37-39,42"), {37, 38, 39, 42})
 
-    def test_trim(self):
+    def test_shared_trim(self):
         nan = float("nan")
-        self.assertEqual(trim_index([0, 0, 2, 0, 3]), 2)
-        self.assertEqual(trim_index([0, 0, 2], True), 0)
-        self.assertEqual(trim_index([0, 0]), 0)
-        self.assertEqual(trim_index([0, nan, 2]), 1)
-        self.assertEqual(trim_index([nan, 0, 2]), 0)
+        times = [0, 1, 2, 3, 4, 5]
+        series = [(times, [0, 0, 2, 0, 3]),
+                  (times, [0, 1, 0, 2, 0]),
+                  (times, [0, 0, 0, 0, 0])]
+        self.assertEqual(comparison_range(series), (1, 5))
+        self.assertEqual(comparison_range(series, True), (0, 5))
+        self.assertEqual(comparison_range([(times, [0]*5)]*3), (0, 5))
+        self.assertEqual(comparison_range(series[:2] +
+                         [(times, [nan, 0, 0, 0, 0])]), (0, 5))
+        self.assertEqual(comparison_range(series[:2] +
+                         [([1, 3, 6], [0, 0])]), (0, 6))
+        self.assertEqual(comparison_range([
+            ([0, 0.5, 2, 5], [0, 0, 3]),
+            ([0, 1, 5], [0, 1]),
+            ([0, 5], [0])]), (1, 5))
 
     def test_port_and_pair_aggregation_missing_and_gap(self):
         keys = ("sample_id case_id start_ns end_ns topology_epoch te_epoch "
@@ -78,25 +88,39 @@ class StorageLeafReplayTests(unittest.TestCase):
             self.assertEqual(cap[53, 37][4], 8)
             self.assertEqual(rate[53, 49][3], 0)
             out = Path(tmp) / "plots"
-            summary = export_plots(out, pairs, edges, rate, cap, scale=2, dpi=40)
+            cases = {scheme: (edges, rate, cap) for scheme in SCHEMES}
+            summary = export_plots(out, pairs, cases, scale=2, dpi=40)
             self.assertEqual(summary[0]["plot_start_s"], 1e-8)
-            self.assertEqual(summary[0]["peak_tx_gbps"], 16)
-            self.assertEqual(summary[1]["status"], "zero_observed")
+            self.assertEqual(summary[0]["ecmp_peak_tx_gbps"], 16)
+            self.assertEqual(summary[1]["toe_status"], "zero_observed")
             self.assertTrue((out / "storage_to_prefill/L53_to_L37.png").is_file())
             self.assertTrue((out / "storage_to_decode/L53_to_L49.png").is_file())
             self.assertTrue((out / "index.csv").is_file())
+            self.assertEqual(summary[0]["te_peak_tx_gbps"], 16)
+            self.assertEqual(summary[0]["toe_peak_tx_gbps"], 16)
+            stacked = export_plots(out / "stacked", pairs, cases, dpi=40,
+                                   layout="stacked")
+            self.assertEqual(stacked[0]["plot_start_s"], summary[0]["plot_start_s"])
+            self.assertTrue((out / "stacked" / stacked[0]["image"]).is_file())
 
     def test_repository_smoke10ms(self):
         fixture = TOOLS / "replay_dashboard/smoke10ms"
         topology = read_topology(fixture / "topology")
         groups = leaf_roles(topology, [{11}, {10}, {12, 13}])
         pairs = target_pairs(groups)
+        cases = {}
         for mode in ("ecmp", "te", "toe"):
             path = log_path(fixture / mode)
             edges, rate, cap = load_samples(path, pairs)
             self.assertGreater(len(edges), 1)
             self.assertEqual(len(rate[11, 10]), len(edges) - 1)
             self.assertEqual(len(cap[11, 10]), len(edges) - 1)
+            cases[mode.upper()] = (edges, rate, cap)
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = export_plots(Path(tmp), pairs, cases, dpi=40)
+            self.assertEqual(len(summary), 3)
+            for row in summary:
+                self.assertTrue((Path(tmp) / row["image"]).is_file())
 
 
 if __name__ == "__main__":
